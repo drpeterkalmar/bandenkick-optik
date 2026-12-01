@@ -1,0 +1,471 @@
+// Pass (Nacht 2b): Empfänger im Kegel um die Stick-Richtung (ohne Stick: Blickrichtung), gewichtet nach Winkel,
+// Abstand und freiem Passweg – direkt oder über die Längsbande (Spiegelbild des Mitspielers). Kein Mitspieler im
+// Kegel → Pass in den freien Raum. Gespielt wird IN DEN LAUFWEG: Treffpunkt aus Laufrichtung/Tempo des Empfängers
+// und der echten Rollphysik (Roll-Tabelle aus ball.js, Iteration über die Ankunftszeit). Hoch = Chip mit Rückdrall,
+// Abflug 25–45° je nach Weite, Landepunkt im Laufweg, Scheitel unter dem Dachnetz.
+// Technik nach Lage: vor dem Körper Innenseite/Vorfuß, seitlich Außenrist, hinter dem Körper (Ball am Standbein) Hacke.
+import { passDist, passSpeedAt, passSpeedFor, passTimeTo, passScharf, chipTime, chipApex, chipSpeedFor, chipBack, bankRatio, clamp } from './kickplan.js';
+import { passTechnique, PASS_PROPS } from './technique.js';
+import { bestLob, flatSlack, hochBack } from './hochpass.js';
+
+const DEG = Math.PI / 180;
+
+// Abstand eines Punkts zur Strecke a→b
+function segDist(px, pz, ax, az, bx, bz) {
+  const ex = bx - ax, ez = bz - az, L2 = ex * ex + ez * ez || 1;
+  const t = clamp(((px - ax) * ex + (pz - az) * ez) / L2, 0, 1);
+  return Math.hypot(px - ax - ex * t, pz - az - ez * t);
+}
+function laneFree(game, team, ax, az, bx, bz, skip = -1) {
+  let m = 9;
+  for (const o of game.players) if (o.team !== team && o.id !== skip) m = Math.min(m, segDist(o.x, o.z, ax, az, bx, bz));
+  return m;
+}
+
+// Nacht 2e: Würde ein Pass in Richtung ad (Weite D) aufs eigene Tor zu durch den eigenen Torraum (+1 m) laufen? Nur im Spiel.
+function ownGoalRisk(game, pl, from, ad, D) {
+  const R = game.match ? game.rules : null;
+  if (!R || game.challenge || game.P.rueckpass) return false;
+  const gx = R.goalX(pl.team), ex = gx - from[0], ez = -from[1];
+  if (ad[0] * ex + ad[1] * ez <= 0) return false; // weg vom eigenen Tor
+  return segDist(gx, 0, from[0], from[1], from[0] + ad[0] * D, from[1] + ad[1] * D) < game.P.torraum + 1;
+}
+
+// Hoch = Nacht 2c feste Flanke (?flanke=): bei 8 m 24°, ab 15 m 14°, 2,5 U/s Rückdrall; kurz bleibt der Chip steil.
+// Laufweg des Empfängers: läuft mit seinem Tempo weiter (höchstens ~2,2 s), bleibt 0,7 m vor der Bande
+export function runPath(cage, r0, rv, T, maxT = 2.2) {
+  const tt = Math.min(T, maxT);
+  const lx = cage.hx - 0.7, lz = cage.hz - 0.7;
+  return [clamp(r0[0] + rv[0] * tt, -lx, lx), clamp(r0[1] + rv[1] * tt, -lz, lz)];
+}
+
+// Flacher Pass in den Laufweg. Auto-Stärke: Ankunftszeit T so, dass der Ball mit angenehmem Tempo ankommt
+// (4,3 m/s + 0,12 m/s je Meter, Relativtempo zum Empfänger ≤ 8 m/s). Mit fester Stärke (Halten): T so, dass der Ball
+// den Laufweg genau trifft. Gibt {T, u, meet, vArr, D} zurück.
+// n8: aim/maxDev – nur Treffpunkte höchstens maxDev° neben der Stick-Richtung (Richtungstreue); keiner möglich → null
+export function leadFlat(P, cage, b0, r0, rv, { speedMul = 1, maxSpeed = P.passMaxSpeed, aim = null, maxDev = 180 } = {}) {
+  let best = null;
+  const cMax = Math.cos(maxDev * DEG), sch = passScharf(P);
+  for (let T = 0.25; T <= 3.6; T += 0.02) {
+    const R = runPath(cage, r0, rv, T, P.vorhaltMax);
+    const D = Math.hypot(R[0] - b0[0], R[1] - b0[1]);
+    if (aim && D > 0.5 && ((R[0] - b0[0]) * aim[0] + (R[1] - b0[1]) * aim[1]) / D < cMax) continue;
+    const u = passSpeedFor(P, D, T);
+    if (u == null || u > maxSpeed) continue;
+    const vA = passSpeedAt(P, u, T);
+    const dx = (R[0] - b0[0]) / (D || 1), dz = (R[1] - b0[1]) / (D || 1);
+    const rel = Math.hypot(vA * dx - rv[0], vA * dz - rv[1]);
+    // Nacht 2e (passfix): zügiger – kommt mit passArr + 0,15 m/s je Meter an (8 m: 6,7 m/s statt 5,3); gemessen wurden 4 von 5
+    // abgefangenen Pässen am Weg abgefangen, meist vom Gegner, der den Passgeber presst
+    // n10: × passScharf (schärfere Pässe), auch die Grenze des Relativtempos beim Empfänger (bis passRelMax). Kurze Pässe wachsen
+    // weniger mit (bis passScharfD0 m gar nicht, ab passScharfD1 m voll) – sonst versprangen kurze Bot-Pässe am Empfänger
+    const sD = 1 + (sch - 1) * clamp((D - P.passScharfD0) / Math.max(0.1, P.passScharfD1 - P.passScharfD0), 0, 1);
+    const vIdeal = (P.passfix ? P.passArr + 0.15 * D : 4.3 + 0.12 * D) * sD, relMax = Math.min(P.passRelMax, 8 * sD);
+    const cost = ((vA - vIdeal) / 1.2) ** 2 + (T > 2.4 ? (T - 2.4) * 2 : 0) + (rel > relMax ? (rel - relMax) ** 2 : 0) + (vA < 1.2 ? 4 : 0);
+    if (!best || cost < best.cost) best = { cost, T, u, meet: R, vArr: vA, D };
+  }
+  if (!best && aim) return null;
+  if (!best) { // zu weit: so hart wie erlaubt Richtung Laufweg
+    const R = runPath(cage, r0, rv, 1.5), D = Math.hypot(R[0] - b0[0], R[1] - b0[1]);
+    best = { T: passTimeTo(P, maxSpeed, D), u: maxSpeed, meet: R, vArr: 0, D };
+  }
+  if (speedMul !== 1) { // Stärke aus der Haltedauer: Tempo fest, Treffpunkt auf dem Laufweg neu suchen
+    const u = clamp(best.u * speedMul, 2, maxSpeed);
+    let pick = null;
+    for (let T = 0.1; T <= 4; T += 0.02) {
+      const R = runPath(cage, r0, rv, T);
+      const D = Math.hypot(R[0] - b0[0], R[1] - b0[1]);
+      const err = Math.abs(passDist(P, u, T) - D);
+      if (!pick || err < pick.err) pick = { err, T, R, D };
+    }
+    best = { T: pick.T, u, meet: pick.R, vArr: passSpeedAt(P, u, pick.T), D: pick.D };
+  }
+  return best;
+}
+
+// Chip (hoher Pass mit Rückdrall): Abflug steil bei kurzen, flach bei weiten Pässen; Landepunkt = Laufweg zur
+// Landezeit (Iteration über die Chip-Tabelle); Scheitel ≥ 0,5 m unter dem Dachnetz. Gibt {T, u, el, meet, D, apex}.
+export function chipElev(P, D) {
+  const old = clamp(P.chipElevMax - (P.chipElevMax - P.chipElevMin) * (D - 5) / 12, P.chipElevMin, P.chipElevMax);
+  const f = clamp(P.flanke ?? 0, 0, 1);
+  if (!f) return old;
+  // Nacht 2c: feste Flanke – bis 5 m steiler Chip (über den Tormann), bei flankeD m flankeElev, ab 15 m flankeMin
+  const nw = D <= 5 ? P.chipElevMax
+    : D <= P.flankeD ? P.chipElevMax + (P.flankeElev - P.chipElevMax) * (D - 5) / (P.flankeD - 5)
+      : Math.max(P.flankeMin, P.flankeElev + (P.flankeMin - P.flankeElev) * (D - P.flankeD) / Math.max(0.1, 15 - P.flankeD));
+  return old + (nw - old) * f;
+}
+export function leadChip(P, cage, b0, r0, rv, { speedMul = 1 } = {}) {
+  let T = 1.0, res = null;
+  const top = P.roof ? P.roofH - 0.5 : 99;
+  for (let it = 0; it < 7; it++) {
+    const R = runPath(cage, r0, rv, T);
+    let D = Math.max(1.5, Math.hypot(R[0] - b0[0], R[1] - b0[1]));
+    let el = chipElev(P, D), u = chipSpeedFor(P, el, D);
+    while (u != null && chipApex(P, el, u) > top && el > 18) { el -= 4; u = chipSpeedFor(P, el, D); }
+    if (u == null) { el = Math.min(P.chipElevMin, chipElev(P, 99)); u = chipSpeedFor(P, el, D) ?? 24; }
+    const T2 = chipTime(P, el, u);
+    res = { T: T2, u, el, meet: R, D, apex: chipApex(P, el, u) };
+    if (Math.abs(T2 - T) < 0.01) break;
+    T = T2;
+  }
+  if (speedMul !== 1) { res.u = clamp(res.u * speedMul, 3, 24); res.T = chipTime(P, res.el, res.u); }
+  return res;
+}
+
+// Bandenpass über die Längsbande (Seite s = ±1): Zielpunkt an der Bande aus der gemessenen Abprall-Kennzahl ρ,
+// Tempo so, dass der Ball nach dem Abprall (Anteil keep) mit ~4,5 m/s ankommt
+// n10: Ankunft × passScharf; zu hart für passMaxSpeed → mit dem Tempo von 0.7.0 (scharf = 1)
+export function leadBank(P, cage, b0, r0, rv, s, scharf = passScharf(P)) {
+  const br = bankRatio(P, cage, 0), r = P.ballR;
+  const zw = s * (cage.hz - r);
+  let M = r0, out = null;
+  for (let it = 0; it < 3; it++) {
+    const d1 = Math.abs(zw - b0[1]), d2 = Math.abs(zw - M[1]);
+    if (d1 < 0.6 || d2 < 0.4) return null;
+    const a = (M[0] - b0[0]) / (1 + br.rho * d2 / d1);
+    const wx = b0[0] + a;
+    if (Math.abs(wx) > cage.hx - 0.8) return null;
+    const L1 = Math.hypot(a, d1), L2 = Math.hypot(M[0] - wx, d2);
+    // Tempo nach dem Abprall: kommt mit ~4,5 m/s beim Empfänger an
+    let lo = 2, hi = 22;
+    for (let i = 0; i < 18; i++) { const m = (lo + hi) / 2; const t = passTimeTo(P, m, L2); if (!Number.isFinite(t) || passSpeedAt(P, m, t) < 4.5 * scharf) lo = m; else hi = m; }
+    const u2 = (lo + hi) / 2, v1 = u2 / Math.max(0.35, br.keep);
+    lo = v1; hi = 24;
+    for (let i = 0; i < 18; i++) { const m = (lo + hi) / 2; const t = passTimeTo(P, m, L1); if (!Number.isFinite(t) || passSpeedAt(P, m, t) < v1) lo = m; else hi = m; }
+    const u = (lo + hi) / 2;
+    const T = passTimeTo(P, u, L1) + passTimeTo(P, u2, L2);
+    out = { T, u, aim: [wx, zw + s * 0.3], meet: M, L1, L2, D: L1 + L2 };
+    M = runPath(cage, r0, rv, T);
+  }
+  if (out && out.u > P.passMaxSpeed + 2 && scharf > 1) return leadBank(P, cage, b0, r0, rv, s, 1);
+  return out && out.u <= P.passMaxSpeed + 2 ? out : null;
+}
+
+// Mögliche Empfänger: Mitspieler direkt und über beide Längsbanden, dazu Challenge-Ziele. Bewertet nach Winkel zur
+// Zielrichtung (Kegel ±passCone), Abstand und freiem Passweg. aim = [x, z] (Einheitsvektor).
+export function passCandidates(game, pl, aim, from, cone = game.P.passCone) {
+  const P = game.P, cage = game.cage, R = game.match ? game.rules : null;
+  const list = [];
+  // Nacht 2e: kein Rückpass – die eigene letzte Hand im Torraum ist kein Empfänger (?rueckpass=1 = alt)
+  const mates = game.players.filter((m) => m.team === pl.team && m.id !== pl.id && !(R && R.isBackPassTarget(m))).map((m) => ({ id: m.id, x: m.x, z: m.z, vx: m.vx, vz: m.vz }));
+  if (game.challenge && game.challenge.passTargets) for (const t of game.challenge.passTargets()) mates.push(t);
+  for (const m of mates) {
+    for (const bank of [0, 1, -1]) {
+      const tz = bank ? bank * 2 * cage.hz - m.z : m.z;
+      const dx = m.x - from[0], dz = tz - from[1], D = Math.hypot(dx, dz);
+      if (D < 1.2) continue;
+      const ang = Math.acos(clamp((dx * aim[0] + dz * aim[1]) / D, -1, 1)) / DEG;
+      if (ang > cone && !(bank && P.passfix && cone > P.passCone)) continue; // (passfix: Bande zum gemeinten auch außerhalb)
+      const D0 = Math.hypot(m.x - from[0], m.z - from[1]);
+      let lane;
+      if (bank) {
+        const zw = bank * cage.hz, k = (zw - from[1]) / (tz - from[1] || 1e-6), wx = from[0] + dx * k;
+        lane = Math.min(laneFree(game, pl.team, from[0], from[1], wx, zw), laneFree(game, pl.team, wx, zw, m.x, m.z));
+        if (Math.abs(wx) > cage.hx - 0.8) continue;
+      } else lane = laneFree(game, pl.team, from[0], from[1], m.x, m.z);
+      const wAng = 1 - 0.6 * (ang / cone) ** 2;
+      const wDist = D0 < 2 ? 0.25 : D0 < 3.5 ? 0.75 : D0 <= 14 ? 1 : 0.8;
+      const wLane = clamp((lane - 0.25) / 1.1, 0.15, 1);
+      const score = wAng * wDist * wLane * (bank ? 0.72 : 1) * (m.virtual ? 1.1 : 1);
+      list.push({ ...m, bank, ang, lane, score, D0 });
+    }
+  }
+  list.sort((a, b) => b.score - a.score);
+  return list;
+}
+
+// Nacht 2e (?passfix=1): Empfänger wie gemeint. Gemessen gingen 11–20 % der Pässe im Lauf zu einem anderen Mitspieler als
+// dem, auf den der Stick zeigte – weil bei zugestelltem Weg ein anderer im Kegel (auch über die Bande) mehr Punkte bekam.
+// Jetzt: der Mitspieler, auf den der Stick am genauesten zeigt (±passCone), gewinnt; nur wenn zwei fast gleich genau
+// getroffen sind (< 10°), entscheiden Weg und Abstand. Ist sein direkter Weg zu (< 0,6 m), geht der Pass über die Bande zu
+// IHM, falls dort frei. Über die Bande zu jemand anderem nur, wenn kein Mitspieler direkt im Kegel liegt (Stick zeigt klar
+// zur Bande). prefer = {to, bank}: beim Tipp gemerkter Empfänger (Hysterese), bleibt gesetzt, solange er im erweiterten
+// Kegel (±60°) liegt.
+function pickReceiver(game, pl, ad, from, prefer = null, stickAim = true) {
+  const list = passCandidates(game, pl, ad, from, 60);
+  const cone = game.P.passCone;
+  // n8 Richtungstreue (mit Stick): kein Bandenpass ohne Mitspieler im Kegel, dessen Abspielrichtung mehr als passTreue° neben dem
+  // Stick liegt
+  const tr = stickAim && game.P.passTreue > 0 ? game.P.passTreue : 180;
+  const direct = list.filter((c) => !c.bank).sort((a, b) => a.ang - b.ang);
+  const banks = list.filter((c) => c.bank && c.ang <= Math.min(cone, tr) && c.lane >= 0.8).sort((a, b) => a.ang - b.ang);
+  let pick = null;
+  if (prefer && prefer.to != null && prefer.to !== -1) {
+    pick = list.find((c) => c.id === prefer.to && c.bank === (prefer.bank || 0)) || direct.find((c) => c.id === prefer.to) || null;
+    // (der beim Tipp gewählte Empfänger bleibt, auch wenn er sich bis zum Kontakt aus dem Kegel bewegt – er war gemeint)
+  }
+  if (!pick && direct.length && direct[0].ang <= cone) {
+    pick = direct[0];
+    const second = direct[1];
+    if (second && second.ang <= cone && second.ang - pick.ang < 10 && second.score > pick.score) pick = second;
+    // Stick zeigt klar auf ein Spiegelbild an der Bande (≤ 12° daneben und ≥ 12° genauer als auf den direkten Mitspieler)
+    // (nur mit Stick – ohne Stick zählt der Blick, und der zeigt nie absichtlich auf die Bande)
+    if (stickAim && banks.length && banks[0].ang <= 12 && banks[0].ang + 12 < pick.ang) pick = banks[0];
+  }
+  if (pick) {
+    if (!pick.bank && pick.lane < 0.6) { // direkter Weg zu: über die Bande zum selben Mitspieler, wenn dort frei
+      // (Umweg über die Bande zum GEMEINTEN – der Ball kommt bei ihm an, deshalb auch weiter als passTreue neben dem Stick)
+      const bk = list.filter((c) => c.bank && c.id === pick.id && c.lane >= 1.0).sort((a, b) => a.ang - b.ang)[0];
+      if (bk) return bk;
+    }
+    return pick;
+  }
+  return banks[0] || null;
+}
+
+// n11 (Peter 02.11.: „Pässe gehen immer hoch“, NACHTRAG 1: „die Pässe wurden bisher immer abgefangen“): hoher Pass mit freiem
+// Passweg. Erst der gemeinte Empfänger (Stick bzw. pickReceiver), dann die anderen Mitspieler (mit Stick ±70° um ihn), je: hoher
+// Pass sicher (Gegner kommen um ≥ hochSicher s zu spät, hochpass.js) → nehmen; sonst ein flacher Pass, wenn DER sicher ist; sonst
+// der nächste. Keiner sicher: fester Empfänger (Bots, Grätsche) → der beste trotzdem, sonst Plan mit unsicher = true (der Spieler
+// behält den Ball, player.kick). Kein Mitspieler: null (Lupfer in den freien Raum wie bisher).
+function planHoch(game, pl, opts, ad, from) {
+  const P = game.P, cage = game.cage, b = game.ball, R = game.match ? game.rules : null;
+  const y0 = opts.y0 ?? Math.max(b.r, b.p.y);
+  let list;
+  if (opts.to != null && opts.to >= 0) { const m = game.players[opts.to]; list = [{ id: m.id, x: m.x, z: m.z, vx: m.vx, vz: m.vz }]; }
+  else {
+    const stickAim = !!(opts.aim || opts.stick);
+    const first = P.passfix ? pickReceiver(game, pl, ad, from, opts.prefer, stickAim) : passCandidates(game, pl, ad, from)[0] || null;
+    const seen = new Set(), all = [];
+    const add = (c) => { if (c && !seen.has(c.id)) { seen.add(c.id); all.push(c); } };
+    add(first);
+    for (const c of passCandidates(game, pl, ad, from, stickAim ? 70 : 180)) add(c);
+    list = all.filter((c) => !(R && !c.virtual && R.isBackPassTarget(game.players[c.id])));
+  }
+  if (!list.length) return null;
+  const must = opts.to != null && opts.to >= 0 || opts.must;
+  let pick = null, any = null;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i], m = c.virtual ? { ...c, vx: 0, vz: 0 } : c;
+    // der gemeinte Empfänger (erster) bekommt den Pass schon mit etwas weniger Reserve (hochGemeint), ein anderer nur sicher
+    const need = i === 0 ? P.hochSicher - P.hochGemeint : P.hochSicher;
+    const lob = bestLob(game, pl, from, m, runPath, { y0, maxU: opts.maxU ?? 26 * Math.max(1, P.passtempo) });
+    if (lob && (!any || lob.slack > any.lob.slack)) any = { c, lob };
+    if (lob && lob.slack >= need) { pick = { c, lob }; break; }
+    // kurzer flacher Pass, wenn der hohe nicht sicher ist, der flache aber schon (nicht aus der Luft)
+    if (y0 < 0.4) {
+      const f = leadFlat(P, cage, from, [m.x, m.z], [m.vx || 0, m.vz || 0]);
+      if (f) {
+        const D = Math.hypot(f.meet[0] - from[0], f.meet[1] - from[1]) || 1;
+        const fs = flatSlack(game, pl.team, from, [(f.meet[0] - from[0]) / D, (f.meet[1] - from[1]) / D], f.u, f.T, passDist);
+        if (fs >= need) { pick = { c, flat: f, slack: fs }; break; }
+      }
+    }
+  }
+  const unsicher = !pick;
+  if (!pick) pick = any || (must ? null : null);
+  if (!pick) return null;
+  const c = pick.c;
+  if (pick.flat) {
+    const f = pick.flat;
+    return { to: c.id, bank: 0, target: f.meet, meet: f.meet, T: f.T, u: f.u, el: 1.5, back: -0.3 * f.u / b.r, vArr: f.vArr, virtual: !!c.virtual, slack: pick.slack, flach: true };
+  }
+  const L = pick.lob;
+  return { to: c.id, bank: 0, target: L.meet, meet: L.meet, T: L.T, u: L.u, el: L.el, back: hochBack(P), chip: true, hoch: true, hArr: L.hArr, apex: L.apex,
+    side: L.side, curve: L.curve, dirH: L.dir, slack: L.slack, unsicher: unsicher && !must, virtual: !!c.virtual };
+}
+
+// n14 (Peter 13.11.: „Der Passknopf soll immer in den freien Raum richtung tor gehen, am rand gerne über bande“): Steilpass in den
+// freien Raum VOR einem Mitspieler Richtung gegnerisches Tor statt in die Füße bzw. quer/zurück. Der Stick wählt nur, welcher
+// Mitspieler (bzw. welche Seite); ohne Stick der mit dem meisten freien Raum Richtung Tor. Treffpunkte: vor dem Mitspieler
+// (raumL m, ±40° um die Angriffsrichtung), mindestens raumGewinn m näher am gegnerischen Tor als der Ball, nicht im Torraum des
+// Gegners; er muss rechtzeitig dort sein und klar vor jedem Gegner (raumFrei s). Die Bahn wird wie jeder hohe Pass gelöst und gegen
+// die Erreichbarkeit der Gegner geprüft (bestLob, Zeitreserve). Steht Passgeber oder Empfänger ≤ raumRand m an der Längsbande,
+// geht er bevorzugt flach über die Bande (leadBank), wenn der direkte Weg nicht klar sicherer ist. Kein sicherer Raum → null
+// (planHoch wie 0.10.0: sicherste Option, nie aufs eigene Tor). Nur für den Pass-Knopf (ohne festen Empfänger), nicht für Bots.
+const RAUM_L = [2.5, 4, 5.5, 7], RAUM_W = [0, -20, 20, -40, 40];
+function bankSlack(game, team, from, bk) {
+  const P = game.P, aimD = Math.hypot(bk.aim[0] - from[0], bk.aim[1] - from[1]) || 1;
+  const d1 = [(bk.aim[0] - from[0]) / aimD, (bk.aim[1] - from[1]) / aimD];
+  const t1 = passTimeTo(P, bk.u, bk.L1);
+  if (!Number.isFinite(t1)) return -9;
+  const s1 = flatSlack(game, team, from, d1, bk.u, t1, passDist);
+  const wall = [from[0] + d1[0] * bk.L1, from[1] + d1[1] * bk.L1];
+  const u2 = passSpeedAt(P, bk.u, t1) * bankRatio(P, game.cage, 0).keep;
+  const L2 = Math.hypot(bk.meet[0] - wall[0], bk.meet[1] - wall[1]) || 1, t2 = Math.max(0.1, bk.T - t1);
+  const s2 = flatSlack(game, team, wall, [(bk.meet[0] - wall[0]) / L2, (bk.meet[1] - wall[1]) / L2], Math.max(1, u2), t2, passDist) - t1;
+  return Math.min(s1, s2);
+}
+function planRaum(game, pl, opts, ad, from) {
+  const P = game.P, cage = game.cage, R = game.match ? game.rules : null, b = game.ball;
+  if (!R || game.challenge) return null;
+  const att = R.goalX(pl.team) > 0 ? -1 : 1, opp = 1 - pl.team, vT = 0.9 * P.vTop;
+  const y0 = opts.y0 ?? Math.max(b.r, b.p.y);
+  const stickAim = !!(opts.aim || opts.stick);
+  let mates = game.players.filter((m) => m.team === pl.team && m.id !== pl.id && !R.isBackPassTarget(m) && m.hand.mode !== 'hold');
+  if (!mates.length) return null;
+  // Laufzeit zu (x, z) mit Antritt: aus dem Stand ~0,4 s länger als mit vollem Tempo in diese Richtung; r = Reichweite
+  const tReach = (o, x, z, r) => {
+    const d = Math.hypot(x - o.x, z - o.z), v0 = d > 0.1 ? clamp(((x - o.x) * (o.vx || 0) + (z - o.z) * (o.vz || 0)) / d / P.vTop, 0, 1) : 1;
+    return 0.15 + Math.max(0, d - r) / vT + 0.4 * (1 - v0);
+  };
+  const angTo = (x, z) => { const dx = x - from[0], dz = z - from[1], D = Math.hypot(dx, dz) || 1; return Math.acos(clamp((dx * ad[0] + dz * ad[1]) / D, -1, 1)) / DEG; };
+  // Stick: der Mitspieler, auf den er am genauesten zeigt (±raumKegel°); zeigt er auf keinen, zählt die Seite (Winkel als Abzug)
+  let meant = -1;
+  if (stickAim) {
+    const byAng = mates.map((m) => ({ m, a: angTo(m.x, m.z) })).sort((x, y) => x.a - y.a);
+    if (byAng[0].a <= P.raumKegel) { meant = byAng[0].m.id; mates = [byAng[0].m]; }
+  }
+  const hz = cage.hz, lx = cage.hx - 1.0, lz = hz - 0.8;
+  const cands = [];
+  for (const m of mates) {
+    for (const L of RAUM_L) for (const w of RAUM_W) {
+      const a = w * DEG, qx = m.x + att * Math.cos(a) * L, qz = m.z + Math.sin(a) * L;
+      if (Math.abs(qx) > lx || Math.abs(qz) > lz || R.inBox(opp, qx, qz, 0.3)) continue;
+      const gain = (qx - from[0]) * att;
+      if (gain < P.raumGewinn) continue;
+      // (Laufzeit mit Antritt: aus dem Stand ~0,4 s länger als mit vollem Tempo in diese Richtung)
+      const tm = tReach(m, qx, qz, 0);
+      let to = 9;
+      for (const o of game.players) if (o.team !== pl.team) to = Math.min(to, tReach(o, qx, qz, 0.6) + 0.15); // (Gegner lesen den Pass später)
+      const marg = to - tm;
+      if (marg < P.raumFrei) continue;
+      let h = 1.5 * Math.min(marg, 1.2) + 0.12 * gain + 0.4 * (qx * att) / cage.hx - 0.05 * Math.abs(L - 4.5);
+      if (stickAim && meant < 0) h -= 0.012 * angTo(qx, qz);
+      cands.push({ m, q: [qx, qz], tm, h, gain });
+    }
+  }
+  if (!cands.length) return null;
+  cands.sort((x, y) => y.h - x.h);
+  const still = (cage0, r0) => [r0[0], r0[1]];
+  let tries = 0;
+  const seen = new Set();
+  for (const c of cands) {
+    if (tries >= P.raumVersuche) break;
+    const key = c.m.id + ':' + Math.round(c.q[0]) + ':' + Math.round(c.q[1]);
+    if (seen.has(key)) continue;
+    seen.add(key); tries++;
+    const need = c.m.id === meant ? P.hochSicher - P.hochGemeint : P.hochSicher;
+    const tgt = { x: c.q[0], z: c.q[1], vx: 0, vz: 0 };
+    const lob = bestLob(game, pl, from, tgt, still, { y0, maxU: opts.maxU ?? 26 * Math.max(1, P.passtempo), tMin: c.tm - P.raumSpaet });
+    const lobOk = lob && lob.slack >= need && c.tm <= lob.T + P.raumSpaet && !ownGoalRisk(game, pl, from, lob.dir, lob.D);
+    // Randlage: über die Bande (flach), wenn sicher und der direkte Weg nicht klar sicherer ist
+    let bank = null;
+    if (P.raumRand > 0 && y0 < 0.4 && (Math.abs(from[1]) >= hz - P.raumRand || Math.abs(c.m.z) >= hz - P.raumRand)) {
+      const side = Math.abs(from[1]) >= hz - P.raumRand ? Math.sign(from[1]) || 1 : Math.sign(c.m.z) || 1;
+      const bk = leadBank(P, cage, from, c.q, [0, 0], side);
+      if (bk && c.tm <= bk.T + P.raumSpaet) { const sl = bankSlack(game, pl.team, from, bk); if (sl >= need) bank = { bk, side, slack: sl }; }
+    }
+    if (bank && (!lobOk || lob.slack - bank.slack < P.raumBandeVorteil)) {
+      const bk = bank.bk;
+      return { to: c.m.id, bank: bank.side, target: bk.aim, meet: bk.meet, T: bk.T, u: bk.u, el: 1.5, back: -0.3 * bk.u / b.r, slack: bank.slack, flach: true, raum: true };
+    }
+    if (lobOk) {
+      return { to: c.m.id, bank: 0, target: lob.meet, meet: lob.meet, T: lob.T, u: lob.u, el: lob.el, back: hochBack(P), chip: true, hoch: true, hArr: lob.hArr, apex: lob.apex,
+        side: lob.side, curve: lob.curve, dirH: lob.dir, slack: lob.slack, raum: true };
+    }
+  }
+  return null;
+}
+
+// Kompletter Pass-Plan. opts: mode 'std' (flach) | 'var' (hoch), power (null = Auto-Stärke), stick [x,z]|null,
+// to (fester Empfänger, Bots), aim (Richtung überschreiben), noiseMul
+export function planPass(game, pl, opts = {}) {
+  const P = game.P, cage = game.cage, b = game.ball;
+  const from = [b.p.x, b.p.z];
+  const fx = Math.cos(pl.face), fz = Math.sin(pl.face);
+  const aim = opts.aim || opts.stick || [fx, fz];
+  const al = Math.hypot(aim[0], aim[1]) || 1;
+  const ad = [aim[0] / al, aim[1] / al];
+  // (Challenges behalten den flachen Pass: Bandenpass, Doppelpass usw. sind dafür gebaut, die Bestwerte bleiben vergleichbar)
+  const hoch = P.hochpass && !opts.flach && opts.power == null && !game.challenge;
+  const chip = opts.mode === 'var' || hoch;
+  const power = opts.power;
+  let cand = null, freeD = null;
+  let plan;
+  // n14 (passraum): Pass-Knopf (kein fester Empfänger) → Steilpass in den freien Raum Richtung Tor, sonst wie 0.10.0
+  if (hoch && P.passraum && opts.to == null) plan = planRaum(game, pl, opts, ad, from);
+  if (hoch && !plan) plan = planHoch(game, pl, opts, ad, from);
+  if (plan) { /* n11: hoher (bzw. sicherer flacher) Pass steht */ }
+  else if (opts.to != null && opts.to >= 0) {
+    const m = game.players[opts.to];
+    cand = { id: m.id, x: m.x, z: m.z, vx: m.vx, vz: m.vz, bank: 0 };
+  } else {
+    cand = P.passfix ? pickReceiver(game, pl, ad, from, opts.prefer, !!(opts.aim || opts.stick)) : passCandidates(game, pl, ad, from)[0] || null;
+    // Nacht 2e: zeigt der Stick (ohne Mitspieler im Kegel) aufs eigene Tor, geht der Pass zum nächstbesten Mitspieler im
+    // erweiterten Kegel (±70°) oder seitlich in den freien Raum – nie aufs eigene Tor zu
+    if (!cand && ownGoalRisk(game, pl, from, ad, power == null ? P.passFree : 18)) {
+      // (n8 Richtungstreue mit Stick: kein Ausweichen auf Mitspieler bis ±70° – die Suche nahm dabei sogar Bandenpässe in jedem
+      // Winkel, gemessen 127° neben dem Stick; stattdessen unten kürzer in Stick-Richtung bzw. höchstens passTreue° gedreht)
+      const treu = P.passTreue > 0 && !!(opts.aim || opts.stick);
+      cand = treu ? null : passCandidates(game, pl, ad, from, 70)[0] || null;
+      // n8 Richtungstreue: erst kürzer in Stick-Richtung (bis 3 m), dann um höchstens passTreue° drehen – erst dann wie bisher
+      let kurz = 0;
+      if (!cand && P.passTreue > 0 && power == null) {
+        for (let D = P.passFree - 1; D >= 3 && !kurz; D -= 1) if (!ownGoalRisk(game, pl, from, ad, D)) kurz = D;
+        const a0 = Math.atan2(ad[1], ad[0]);
+        for (let k = 1; k * 10 <= P.passTreue && !kurz; k++) for (const sg of [1, -1]) {
+          const d = [Math.cos(a0 + sg * k * 10 * DEG), Math.sin(a0 + sg * k * 10 * DEG)];
+          if (!kurz && !ownGoalRisk(game, pl, from, d, P.passFree)) { ad[0] = d[0]; ad[1] = d[1]; kurz = P.passFree; }
+        }
+      }
+      if (kurz) freeD = kurz;
+      else if (!cand) {
+        const a0 = Math.atan2(ad[1], ad[0]);
+        for (let k = 1; k <= 18; k++) {
+          const opt = [1, -1].map((sg) => [Math.cos(a0 + sg * k * 10 * DEG), Math.sin(a0 + sg * k * 10 * DEG)]).filter((d) => !ownGoalRisk(game, pl, from, d, power == null ? P.passFree : 18));
+          if (opt.length) { opt.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])); ad[0] = opt[0][0]; ad[1] = opt[0][1]; break; }
+        }
+      }
+    }
+  }
+  if (!plan && cand) {
+    const r0 = [cand.x, cand.z], rv = [cand.vx || 0, cand.vz || 0];
+    if (cand.bank && !chip) {
+      const bk = leadBank(P, cage, from, r0, rv, cand.bank);
+      if (bk) plan = { to: cand.id, bank: cand.bank, target: bk.aim, meet: bk.meet, T: bk.T, u: bk.u, el: 1.5, back: -0.3 * bk.u / b.r, virtual: !!cand.virtual };
+    }
+    if (!plan && chip) {
+      const c = leadChip(P, cage, from, r0, rv, { speedMul: power == null ? 1 : 0.9 + 0.3 * power });
+      plan = { to: cand.id, bank: 0, target: c.meet, meet: c.meet, T: c.T, u: c.u, el: c.el, back: chipBack(P), chip: true, apex: c.apex, virtual: !!cand.virtual };
+    }
+    if (!plan) {
+      // n8 Richtungstreue (Mensch mit Stick): Treffpunkt im Laufweg höchstens passTreue° neben dem Stick; geht das nicht, zum
+      // Mitspieler, wo er jetzt steht (wenn der dort liegt) – sonst in den freien Raum in Stick-Richtung (cand = null unten)
+      const treu = (opts.aim || opts.stick) && opts.to == null && P.passTreue > 0 && P.treueVorhalt > 0 && !cand.virtual;
+      let f = leadFlat(P, cage, from, r0, rv, { speedMul: power == null ? 1 : 0.8 + 0.7 * power, ...(treu ? { aim: ad, maxDev: P.passTreue } : {}) });
+      if (!f && treu) {
+        const dx = r0[0] - from[0], dz = r0[1] - from[1], D = Math.hypot(dx, dz) || 1;
+        if ((dx * ad[0] + dz * ad[1]) / D >= Math.cos(P.passTreue * DEG)) f = leadFlat(P, cage, from, r0, [0, 0], { speedMul: power == null ? 1 : 0.8 + 0.7 * power });
+      }
+      if (f) plan = { to: cand.id, bank: 0, target: f.meet, meet: f.meet, T: f.T, u: f.u, el: 1.5, back: -0.3 * f.u / b.r, vArr: f.vArr, virtual: !!cand.virtual };
+    }
+  }
+  if (!plan) {
+    // freier Raum in Zielrichtung: Tipp 7 m, Halten 4 … 18 m
+    const D = freeD ?? (power == null ? P.passFree : 4 + 14 * power);
+    const tx = from[0] + ad[0] * D, tz = from[1] + ad[1] * D;
+    if (chip) {
+      const el = chipElev(P, D), u = chipSpeedFor(P, el, D) ?? 18;
+      plan = { to: -1, bank: 0, target: [tx, tz], meet: [tx, tz], T: chipTime(P, el, u), u, el, back: chipBack(P), chip: true };
+    } else {
+      let lo = 1, hi = 24; // kommt mit ~1,8 m/s an
+      for (let i = 0; i < 18; i++) { const m = (lo + hi) / 2; const t = passTimeTo(P, m, D); if (!Number.isFinite(t) || passSpeedAt(P, m, t) < 1.8) lo = m; else hi = m; }
+      const u = (lo + hi) / 2;
+      plan = { to: -1, bank: 0, target: [tx, tz], meet: [tx, tz], T: passTimeTo(P, u, D), u, el: 1.5, back: -0.3 * u / b.r };
+    }
+  }
+  // Technik nach Lage (Winkel Blickrichtung ↔ Passrichtung, Ball am Standbein)
+  const kx = plan.target[0] - from[0], kz = plan.target[1] - from[1], kl = Math.hypot(kx, kz) || 1;
+  const ang = Math.acos(clamp((kx * fx + kz * fz) / kl, -1, 1)) / DEG;
+  const bd = Math.hypot(b.p.x - pl.x, b.p.z - pl.z);
+  let tech = chip ? 'chip' : passTechnique(ang, bd, P);
+  if (plan.flach) tech = passTechnique(ang, bd, P);
+  else if (hoch) { // n11: Technik des hohen Passes nach Lage – Lupfer (Innenseite), Außenrist, Hacke (kurz), mit Effet Kurvenpass
+    const t0 = passTechnique(ang, bd, P);
+    tech = t0 === 'ferse' && plan.u <= 8.5 ? 'ferse' : t0 === 'aussen' && plan.u <= 18 ? 'aussen' : plan.curve ? 'kurve' : 'lupfer';
+  }
+  const props = PASS_PROPS[tech] || PASS_PROPS.chip;
+  // (n14: hohe Lupfer/Kurvenpässe dürfen mit passtempo schneller sein – ihre Bahn ist mit diesem Tempo gelöst)
+  const maxSp = plan.hoch && (tech === 'lupfer' || tech === 'kurve') ? props.maxSpeed * Math.max(1, P.passtempo) : props.maxSpeed;
+  if (plan.u > maxSp) plan.u = maxSp; // Hacke: höchstens ~8 m
+  // Nacht 2e (passfix): Streuung der Tipp-Pässe kleiner (Grundwert passNoise statt 1,1°, Sprint × 1,3 statt × 1,6) – gemessen
+  // lag die Abweichung Vorschau ↔ Abflug bei p90 2–6°, bei 10 m bis 1 m neben dem Laufweg
+  let noise = (P.passfix ? P.passNoise : 1.1) * props.noise * (pl.sprinting ? (P.passfix ? 1.3 : 1.6) : 1) * (opts.noiseMul ?? 1);
+  if (chip && ang > P.passHackeDeg && tech !== 'ferse') noise *= 2.5; // Chip über die Schulter: selten und ungenau
+  plan.dir = plan.dirH || [kx / kl, kz / kl];
+  Object.assign(plan, { kind: 'pass', mode: chip && !plan.flach ? 'var' : 'std', tech, ang, noiseDeg: noise, power, elRad: plan.el * DEG, speed: plan.u });
+  if (plan.flach) plan.chip = false;
+  return plan;
+}
