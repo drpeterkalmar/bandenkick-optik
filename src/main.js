@@ -38,6 +38,7 @@ import { geraeteSchluessel, ladeGeraet, merkeGeraet, messeBilder } from './rende
 import { bildFlaeche, schattenAusschnitt, randPunkte } from './render/schatten.js';
 import { RuckMessung } from './render/ruckmess.js';
 import { OPTIK, optikFlags, SONNE_NEU } from './render/optik.js';
+import { OPTIK3, STIL, optik3Flag, optik3Bauen, optik3Licht, optik3Update } from './render3/index.js';
 import { SonderBild, regelZeile } from './render/sonder.js';
 
 const qs = new URLSearchParams(location.search);
@@ -48,7 +49,7 @@ const DEKO = !!P.deko;
 // n2-Verschönerung (Peter 28.11.: „die Grafik überall verschönern“): ?schoen=0 = Look 0.14.0, ?schoen=-teil,… einzelne Teile aus
 const SCHOEN = schoenFlags(qs, DEKO);
 // Optik 2 (Peter 01.12.: „aufs nächste Grafik-Level“): Licht-Regie, ?optik=1 = Aussehen wie 0.14.1 (render/optik.js)
-Object.assign(OPTIK, optikFlags(qs, DEKO));
+Object.assign(OPTIK, optikFlags(qs, DEKO)); optik3Flag(qs, DEKO); // ?optik=3 = Optik 3 (src/render3), baut auf Optik 2 auf
 const FIG_AB = OPTIK.schatten ? 1 : 2, STUFEN_OPT = { figurenAb: FIG_AB, radius: OPTIK.schatten ? 1 : 3 };
 STIMMUNG.himmel = SCHOEN.himmel; STIMMUNG.wolken = SCHOEN.wolken; AV_SCHOEN.randlicht = SCHOEN.randlicht;
 // n9: Figuren-Satz – Standard Kuscheltiere, ?figuren=menschen = Rocketbox-Menschen wie bis 0.6.x
@@ -264,6 +265,7 @@ let creditsBack = 'menu';
 function setLicht(m) {
   if (deko) deko.setLicht(m);
   kinoLicht(kino, m);
+  if (G.o3) optik3Licht(G.o3, m);
   if (kontakt) kontakt.night = m === 'abend';
 }
 hud.root.addEventListener('click', (e) => {
@@ -340,7 +342,7 @@ async function boot() {
   ]);
   scene.environment = env;
   scene.environmentIntensity = 1.0;
-  const sunDir = OPTIK.sonne ? new THREE.Vector3(...SONNE_NEU).normalize() : dirFromUV(skyInfo.u, skyInfo.v);
+  const sunDir = OPTIK3.an ? new THREE.Vector3(...STIL.tag.sonne).normalize() : OPTIK.sonne ? new THREE.Vector3(...SONNE_NEU).normalize() : dirFromUV(skyInfo.u, skyInfo.v); // Optik 3: tiefe Sonne (31°), lange Schatten zur Kamera
   const sky = DEKO ? makeSkyDeko(skyTex, skyInfo, sunDir) : makeSky(skyTex, skyInfo);
   scene.add(sky);
   const fogCol = new THREE.Color().setRGB(...skyInfo.ground, THREE.SRGBColorSpace).lerp(new THREE.Color().setRGB(...skyInfo.horizon, THREE.SRGBColorSpace), 0.35);
@@ -348,6 +350,10 @@ async function boot() {
   const { sun } = makeSun(skyInfo, quality, game.cage);
   if (SCHOEN.licht) { sun.color.setRGB(1.0, 0.9, 0.76); sun.intensity = 1.45; } // n2: wärmere, kräftigere Sonne (Wolkenlücken)
   if (OPTIK.sonne) { sun.position.copy(sunDir).multiplyScalar(40); sun.intensity = 2.5; scene.environmentIntensity = 0.72; } // Optik 2: Sonne schräg von hinten, kräftiger
+  if (OPTIK3.an) { // Optik 3: warme tiefe Sonne, weniger Himmelslicht, Dunst – vor dem Aufbau der Deko, die sich die Tageswerte merkt
+    const S = STIL.tag; sun.position.copy(sunDir).multiplyScalar(40); sun.color.setRGB(...S.sonneFarbe); sun.intensity = S.sonneStaerke; scene.environmentIntensity = S.umgebung;
+    scene.fog.color.setRGB(...S.dunst); scene.fog.near = S.dunstAb; scene.fog.far = S.dunstBis;
+  }
   scene.add(sun, sun.target);
   G.sun = sun; G.sky = sky;
   field = buildField(P, game.cage, { turfColor, turfNormal, grassColor, grassNormal }, renderer, { deko: DEKO });
@@ -384,6 +390,7 @@ async function boot() {
   if (DEKO) {
     deko = new Deko({ scene, renderer, field, sunDir, quality, A, reduceMotion, sun, sky, figs: figs.filter((f) => f.root), schoen: SCHOEN, cage: game.cage });
     setLicht(lichtMode()); lichtLabel(); G.deko = deko;
+    if (OPTIK3.an) { G.o3 = optik3Bauen({ THREE, scene, renderer, kino, gcam, sun, sky, sunDir, field, deko, figs: figs.filter((f) => f.root), quality, P, cage: game.cage, game, qs, reduceMotion }); optik3Licht(G.o3, lichtMode()); }
   }
   // n4: Kontaktschatten unter Ball und Figuren (ein Draw-Call), ersetzt Ball-Blob und runde Figuren-Flecken
   if (kino && kino.stages.contact && A) {
@@ -874,6 +881,7 @@ function frame() {
   if (deko) deko.update(dt, { pxK, inGame: (mode === 'play' || mode === 'pause') && !rf && !gcam.override, hoch: gcam.mode === 'hoch',
     live: mode === 'play' && !rf, paused: mode === 'pause', still: frozen || mode === 'pause', game, cam: gcam.cam, ball: { p: ballMesh.position, v: b.v }, gold: !rf && !!traumpass(),
     sieg: !rf && game.match && !game.challenge && game.rules.phase === 'end' && game.rules.winner === me().team && document.body.classList.contains('spielende') }); // n2: Siegesfeuerwerk
+  if (G.o3) optik3Update(G.o3, dt, { cam: gcam.cam, modus: gcam.mode, pxK, inGame: (mode === 'play' || mode === 'pause') && !rf && !gcam.override });
   if (sonderBild) sonderBild.update(dt, game.sonder ? game.sonder.view() : null, ballMesh.position, (mode === 'play' || mode === 'pause') && !rf && !am.an, pxK);
   hud.tick(dt);
   const touchUI = document.body.classList.contains('touch');
